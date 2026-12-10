@@ -111,13 +111,15 @@ class AiRepository {
     }
     final json = await _api.breakdownTask(task.id);
     final subtasks = ((json['tasks'] as List?) ?? const []).cast<Map<String, dynamic>>().map(taskFromJson).toList();
+    // The original as the server stored it. Only hide it when the server
+    // says it is deleted, and then with the server's own tombstone row: a
+    // locally made clean tombstone is never pushed, and if the server row
+    // was not deleted, a later sync would not bring it back.
+    final replacedJson = json['replaced_task'];
+    final replaced = replacedJson is Map<String, dynamic> ? taskFromJson(replacedJson) : null;
+    final tombstone = replaced != null && replaced.id == task.id && replaced.deletedAt != null ? replaced : null;
     await db.transaction(() async {
-      await applyRemote(db, RemoteChanges(tasks: subtasks));
-      // The server soft-deleted the original; hide it now, the next sync
-      // brings the authoritative tombstone.
-      final stamp = nowStamp();
-      await (db.update(db.tasks)..where((t) => t.id.equals(task.id)))
-          .write(TasksCompanion(deletedAt: Value(stamp), dirty: const Value(false)));
+      await applyRemote(db, RemoteChanges(tasks: [...subtasks, if (tombstone != null) tombstone]));
     });
     requestSync();
     return subtasks.length;

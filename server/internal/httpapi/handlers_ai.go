@@ -27,12 +27,16 @@ func (a *api) breakdownTask(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	tasks, err := a.svc.BreakdownTask(r.Context(), auth.UserID(r.Context()), in)
+	res, err := a.svc.BreakdownTask(r.Context(), auth.UserID(r.Context()), in)
 	if err != nil {
 		a.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"replaced_task_id": in.TaskID, "tasks": tasks})
+	// replaced_task is the original as stored, with deleted_at set. Clients
+	// apply it as the server's tombstone instead of deleting it themselves.
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"replaced_task_id": in.TaskID, "replaced_task": res.Replaced, "tasks": res.Tasks,
+	})
 }
 
 func (a *api) revisePlan(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -53,6 +54,16 @@ type fakePlanner struct {
 	subtasks []taskDraft
 	gotReq   ai.DecomposeRequest
 
+	// Misbehaviours of the real generator, which writes in its own
+	// transaction. emptyPlan stores the plan row without milestones.
+	// breakdown is "omit" to store every subtask but report one fewer,
+	// "keep" to store subtasks without deleting the original, or "fail" to
+	// store everything and then return an error. stored holds the subtask
+	// ids written by the last breakdown.
+	emptyPlan bool
+	breakdown string
+	stored    []string
+
 	// revise builds the model's answer from the current plan.
 	revise    func(ai.ReviseRequest) ai.PlanRevision
 	gotRevise ai.ReviseRequest
@@ -87,6 +98,9 @@ func (f *fakePlanner) DecomposePlan(ctx context.Context, req ai.DecomposeRequest
 		}); err != nil {
 			return err
 		}
+		if f.emptyPlan {
+			return nil
+		}
 		i := 0
 		for n, m := range ms {
 			mid := uuid.NewString()
@@ -114,12 +128,14 @@ func (f *fakePlanner) DecomposePlan(ctx context.Context, req ai.DecomposeRequest
 func (f *fakePlanner) BreakdownTask(ctx context.Context, req ai.BreakdownRequest) ([]string, error) {
 	var ids []string
 	err := f.store.InWriteTx(ctx, func(q *sqlcgen.Queries, rev int64) error {
-		n, err := q.SoftDeleteTask(ctx, sqlcgen.SoftDeleteTaskParams{Now: &req.Now, ServerRev: rev, ID: req.TaskID, UserID: req.UserID})
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return ai.ErrTaskGone
+		if f.breakdown != "keep" {
+			n, err := q.SoftDeleteTask(ctx, sqlcgen.SoftDeleteTaskParams{Now: &req.Now, ServerRev: rev, ID: req.TaskID, UserID: req.UserID})
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ai.ErrTaskGone
+			}
 		}
 		var mid, date *string
 		if req.MilestoneID != "" {
@@ -140,7 +156,16 @@ func (f *fakePlanner) BreakdownTask(ctx context.Context, req ai.BreakdownRequest
 		}
 		return nil
 	})
-	return ids, err
+	f.stored = ids
+	switch {
+	case err != nil:
+		return nil, err
+	case f.breakdown == "omit":
+		return ids[:len(ids)-1], nil
+	case f.breakdown == "fail":
+		return nil, fmt.Errorf("%w: bad JSON", ai.ErrBadOutput)
+	}
+	return ids, nil
 }
 
 type client struct {
@@ -499,6 +524,87 @@ func TestAIDecomposeAndBreakdown(t *testing.T) {
 		t.Fatalf("weekday scheduling wrong: %s %s %s", *w1[0].ScheduledDate, *w1[1].ScheduledDate, *w2[0].ScheduledDate)
 	}
 	c.do("POST", "/ai/decompose-plan", map[string]any{"prompt": "x", "weekdays": 0}, 400, nil)
+}
+
+// The generator writes in its own transaction. When its result is unusable,
+// the server undoes what it wrote, and clients only hide a task the server
+// really replaced.
+func TestAIPartialWritesAreUndone(t *testing.T) {
+	fp := &fakePlanner{
+		plan: planDraft{Title: "Go", Milestones: []milestoneDraft{
+			{Title: "Phase 1", OrderIndex: 1, Tasks: []taskDraft{{Title: "Basics", EstimatedMinutes: 30}}},
+		}},
+		subtasks: []taskDraft{{Title: "Read", EstimatedMinutes: 15}, {Title: "Write", EstimatedMinutes: 15}},
+	}
+	c := newServer(t, fp)
+	c.login()
+	ctx := context.Background()
+	userID := currentUserID(t, fp.store)
+
+	// A plan stored without milestones is rejected and leaves nothing live.
+	fp.emptyPlan = true
+	c.do("POST", "/ai/decompose-plan", map[string]any{"prompt": "Learn Go", "start_date": "2026-03-02"}, 502, nil)
+	planID := fp.gotReq.PlanID
+	row, err := fp.store.GetPlanIncludingDeleted(ctx, sqlcgen.GetPlanIncludingDeletedParams{ID: planID, UserID: userID})
+	if err != nil || row.DeletedAt == nil {
+		t.Fatalf("orphan plan left live: %+v, %v", row, err)
+	}
+	c.do("GET", "/plans/"+planID, nil, 404, nil)
+	var changes service.SyncResponse
+	c.do("POST", "/sync", service.SyncRequest{}, 200, &changes)
+	for _, p := range changes.Changes.LearningPlans {
+		if p.ID == planID && p.DeletedAt == nil {
+			t.Fatal("sync hands out the orphan plan as live")
+		}
+	}
+
+	fp.emptyPlan = false
+	var plan service.PlanDetail
+	c.do("POST", "/ai/decompose-plan", map[string]any{"prompt": "Learn Go", "start_date": "2026-03-02"}, 201, &plan)
+	task := plan.Milestones[0].Tasks[0]
+
+	assertUndone := func(mode string) {
+		t.Helper()
+		var cur service.Task
+		c.do("PATCH", "/tasks/"+task.ID, map[string]any{"title": task.Title}, 200, &cur)
+		if cur.DeletedAt != nil {
+			t.Fatalf("%s: original not restored: %+v", mode, cur)
+		}
+		if len(fp.stored) == 0 {
+			t.Fatalf("%s: fake stored no subtasks", mode)
+		}
+		for _, id := range fp.stored {
+			if _, err := fp.store.GetTask(ctx, sqlcgen.GetTaskParams{ID: id, UserID: userID}); !db.IsNotFound(err) {
+				t.Fatalf("%s: partial subtask %s kept (err %v)", mode, id, err)
+			}
+		}
+	}
+	for _, mode := range []string{"omit", "keep", "fail"} {
+		fp.breakdown = mode
+		c.do("POST", "/ai/breakdown-task", map[string]any{"task_id": task.ID}, 502, nil)
+		assertUndone(mode)
+	}
+
+	// A good breakdown returns the server's tombstone for the original.
+	fp.breakdown = ""
+	var bd struct {
+		ReplacedTask service.Task   `json:"replaced_task"`
+		Tasks        []service.Task `json:"tasks"`
+	}
+	c.do("POST", "/ai/breakdown-task", map[string]any{"task_id": task.ID}, 201, &bd)
+	if bd.ReplacedTask.ID != task.ID || bd.ReplacedTask.DeletedAt == nil || len(bd.Tasks) != 2 {
+		t.Fatalf("breakdown result: %+v", bd)
+	}
+}
+
+// currentUserID returns the id of the only registered user.
+func currentUserID(t *testing.T, store *db.Store) string {
+	t.Helper()
+	var id string
+	if err := store.DB.QueryRow("SELECT id FROM users").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 func TestAIDisabled(t *testing.T) {

@@ -298,6 +298,61 @@ func (q *Queries) ListTasksChangedSince(ctx context.Context, arg ListTasksChange
 	return items, nil
 }
 
+const listTasksCreatedAt = `-- name: ListTasksCreatedAt :many
+SELECT id, user_id, milestone_id, title, notes, scheduled_date, estimated_minutes, status, created_at, updated_at, deleted_at, server_rev, recurrence_id, start_time, end_time, reminder_minutes, completed_at FROM tasks
+WHERE user_id = ?1 AND created_at = ?2 AND deleted_at IS NULL AND id <> ?3
+ORDER BY id
+`
+
+type ListTasksCreatedAtParams struct {
+	UserID    string
+	CreatedAt string
+	ExcludeID string
+}
+
+// Live tasks stamped with one created_at: what a single generator call
+// inserted, since it uses the timestamp the server gave it.
+func (q *Queries) ListTasksCreatedAt(ctx context.Context, arg ListTasksCreatedAtParams) ([]Task, error) {
+	rows, err := q.db.QueryContext(ctx, listTasksCreatedAt, arg.UserID, arg.CreatedAt, arg.ExcludeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Task
+	for rows.Next() {
+		var i Task
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.MilestoneID,
+			&i.Title,
+			&i.Notes,
+			&i.ScheduledDate,
+			&i.EstimatedMinutes,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+			&i.ServerRev,
+			&i.RecurrenceID,
+			&i.StartTime,
+			&i.EndTime,
+			&i.ReminderMinutes,
+			&i.CompletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listToday = `-- name: ListToday :many
 SELECT
     t.id, t.user_id, t.milestone_id, t.title, t.notes, t.scheduled_date, t.estimated_minutes, t.status, t.created_at, t.updated_at, t.deleted_at, t.server_rev, t.recurrence_id, t.start_time, t.end_time, t.reminder_minutes, t.completed_at,
@@ -405,6 +460,32 @@ func (q *Queries) ListToday(ctx context.Context, arg ListTodayParams) ([]ListTod
 		return nil, err
 	}
 	return items, nil
+}
+
+const restoreTask = `-- name: RestoreTask :execrows
+UPDATE tasks
+SET deleted_at = NULL, updated_at = ?1, server_rev = ?2
+WHERE id = ?3 AND user_id = ?4 AND deleted_at IS NOT NULL
+`
+
+type RestoreTaskParams struct {
+	Now       string
+	ServerRev int64
+	ID        string
+	UserID    string
+}
+
+func (q *Queries) RestoreTask(ctx context.Context, arg RestoreTaskParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, restoreTask,
+		arg.Now,
+		arg.ServerRev,
+		arg.ID,
+		arg.UserID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const softDeleteTask = `-- name: SoftDeleteTask :execrows

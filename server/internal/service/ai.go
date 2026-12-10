@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/remus-craciun/index/server/internal/ai"
-	"github.com/remus-craciun/index/server/internal/db"
 	"github.com/remus-craciun/index/server/internal/db/sqlcgen"
 	"github.com/remus-craciun/index/server/internal/timeutil"
 )
@@ -75,13 +74,27 @@ func (s *Service) DecomposePlan(ctx context.Context, userID string, in Decompose
 	}
 
 	planID := uuid.Must(uuid.NewV7()).String()
-	if err := s.planner.DecomposePlan(ctx, ai.DecomposeRequest{
+	plan, err := s.decomposeAndRead(ctx, userID, planID, ai.DecomposeRequest{
 		PlanID: planID, UserID: userID, Now: s.nowString(),
 		Prompt: prompt, StartDate: startStr, TargetDate: target, MinutesPerDay: perDay, Weekdays: weekdays,
-	}); err != nil {
+	})
+	if err != nil {
+		// The generator writes in its own transaction, so a failed or
+		// unusable run can still have left rows behind. Remove them, or the
+		// next sync pulls an orphan plan onto every device.
+		if derr := s.discardPlan(context.WithoutCancel(ctx), userID, planID); derr != nil {
+			return PlanDetail{}, errors.Join(err, fmt.Errorf("discard plan %s: %w", planID, derr))
+		}
 		return PlanDetail{}, err
 	}
-	// The generator wrote the plan; read it back.
+	return plan, nil
+}
+
+// decomposeAndRead runs the generator and reads back the plan it stored.
+func (s *Service) decomposeAndRead(ctx context.Context, userID, planID string, req ai.DecomposeRequest) (PlanDetail, error) {
+	if err := s.planner.DecomposePlan(ctx, req); err != nil {
+		return PlanDetail{}, err
+	}
 	plan, err := s.GetPlan(ctx, userID, planID)
 	if errors.Is(err, ErrNotFound) {
 		return PlanDetail{}, fmt.Errorf("%w: the generator did not store plan %s", ai.ErrBadOutput, planID)
@@ -95,19 +108,39 @@ func (s *Service) DecomposePlan(ctx context.Context, userID string, in Decompose
 	return plan, nil
 }
 
+// discardPlan soft-deletes a generated plan with its milestones and tasks.
+// Rows that were never written are left alone.
+func (s *Service) discardPlan(ctx context.Context, userID, planID string) error {
+	now := s.nowString()
+	return s.store.InWriteTx(ctx, func(q *sqlcgen.Queries, rev int64) error {
+		if err := q.SoftDeleteTasksByPlan(ctx, sqlcgen.SoftDeleteTasksByPlanParams{
+			Now: &now, ServerRev: rev, UserID: userID, PlanID: planID,
+		}); err != nil {
+			return err
+		}
+		if err := q.SoftDeleteMilestonesByPlan(ctx, sqlcgen.SoftDeleteMilestonesByPlanParams{
+			Now: &now, ServerRev: rev, PlanID: planID, UserID: userID,
+		}); err != nil {
+			return err
+		}
+		_, err := q.SoftDeletePlan(ctx, sqlcgen.SoftDeletePlanParams{Now: &now, ServerRev: rev, ID: planID, UserID: userID})
+		return err
+	})
+}
+
 type BreakdownInput struct {
 	TaskID string `json:"task_id"`
 }
 
 // BreakdownTask has the generator replace a task with subtasks that inherit
 // its milestone and scheduled date. The original task is soft-deleted.
-func (s *Service) BreakdownTask(ctx context.Context, userID string, in BreakdownInput) ([]Task, error) {
+func (s *Service) BreakdownTask(ctx context.Context, userID string, in BreakdownInput) (BreakdownResult, error) {
 	if s.planner == nil {
-		return nil, ErrAIDisabled
+		return BreakdownResult{}, ErrAIDisabled
 	}
 	task, err := s.store.GetTask(ctx, sqlcgen.GetTaskParams{ID: in.TaskID, UserID: userID})
 	if err != nil {
-		return nil, wrapNotFound(err)
+		return BreakdownResult{}, wrapNotFound(err)
 	}
 	req := ai.BreakdownRequest{TaskID: task.ID, UserID: userID, Now: s.nowString(), TaskTitle: task.Title, TaskNotes: task.Notes}
 	if task.EstimatedMinutes != nil {
@@ -129,25 +162,104 @@ func (s *Service) BreakdownTask(ctx context.Context, userID string, in Breakdown
 		req.ScheduledDate = *task.ScheduledDate
 	}
 
-	ids, err := s.planner.BreakdownTask(ctx, req)
-	if errors.Is(err, ai.ErrTaskGone) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
+	ids, genErr := s.planner.BreakdownTask(ctx, req)
 
-	// The generator replaced the task; read the subtasks back.
+	// The generator writes in its own transaction, so check what it actually
+	// stored. Either the original is gone and exactly the reported subtasks
+	// exist, or the call is undone: the original comes back and anything the
+	// call inserted is removed.
+	var (
+		res     BreakdownResult
+		failErr error
+	)
+	ctx = context.WithoutCancel(ctx) // clean up even if the client went away
+	err = s.store.InWriteTx(ctx, func(q *sqlcgen.Queries, rev int64) error {
+		orig, err := q.GetTaskIncludingDeleted(ctx, sqlcgen.GetTaskIncludingDeletedParams{ID: task.ID, UserID: userID})
+		if err != nil {
+			return err
+		}
+		created, err := q.ListTasksCreatedAt(ctx, sqlcgen.ListTasksCreatedAtParams{
+			UserID: userID, CreatedAt: req.Now, ExcludeID: task.ID,
+		})
+		if err != nil {
+			return err
+		}
+
+		failErr = genErr
+		if failErr == nil {
+			var subtasks []Task
+			subtasks, failErr = checkBreakdown(orig, ids, created)
+			if failErr == nil {
+				res = BreakdownResult{Replaced: taskFromRow(orig), Tasks: subtasks}
+				return nil
+			}
+		}
+
+		now := s.nowString()
+		for _, t := range created {
+			if _, err := q.SoftDeleteTask(ctx, sqlcgen.SoftDeleteTaskParams{Now: &now, ServerRev: rev, ID: t.ID, UserID: userID}); err != nil {
+				return err
+			}
+		}
+		// The task was live when the call started, so if it is deleted now,
+		// the generator deleted it. The exception is a "not found" answer:
+		// then someone else deleted it first, unless it carries our stamp.
+		gone := errors.Is(genErr, ai.ErrTaskGone)
+		if orig.DeletedAt != nil && (!gone || *orig.DeletedAt == req.Now) {
+			if _, err := q.RestoreTask(ctx, sqlcgen.RestoreTaskParams{Now: now, ServerRev: rev, ID: task.ID, UserID: userID}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if genErr != nil {
+			return BreakdownResult{}, errors.Join(genErr, err)
+		}
+		return BreakdownResult{}, err
+	}
+	if errors.Is(failErr, ai.ErrTaskGone) {
+		return BreakdownResult{}, ErrNotFound
+	}
+	if failErr != nil {
+		return BreakdownResult{}, failErr
+	}
+	return res, nil
+}
+
+// BreakdownResult is the replaced task, as stored after the breakdown (so
+// with deleted_at set), and its subtasks in order.
+type BreakdownResult struct {
+	Replaced Task
+	Tasks    []Task
+}
+
+// checkBreakdown verifies a breakdown the generator reported as done: the
+// original is soft-deleted, and ids are distinct new tasks that match what
+// the call inserted. It returns the subtasks in the reported order.
+func checkBreakdown(orig sqlcgen.Task, ids []string, created []sqlcgen.Task) ([]Task, error) {
+	if orig.DeletedAt == nil {
+		return nil, fmt.Errorf("%w: the generator did not delete task %s", ai.ErrBadOutput, orig.ID)
+	}
+	byID := make(map[string]sqlcgen.Task, len(created))
+	for _, t := range created {
+		byID[t.ID] = t
+	}
 	out := make([]Task, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		t, err := s.store.GetTask(ctx, sqlcgen.GetTaskParams{ID: id, UserID: userID})
-		if db.IsNotFound(err) {
+		t, ok := byID[id]
+		if !ok {
 			return nil, fmt.Errorf("%w: the generator did not store subtask %s", ai.ErrBadOutput, id)
 		}
-		if err != nil {
-			return nil, err
+		if seen[id] {
+			return nil, fmt.Errorf("%w: subtask %s listed twice", ai.ErrBadOutput, id)
 		}
+		seen[id] = true
 		out = append(out, taskFromRow(t))
+	}
+	if len(out) != len(created) {
+		return nil, fmt.Errorf("%w: the generator stored %d subtasks but reported %d", ai.ErrBadOutput, len(created), len(out))
 	}
 	return out, nil
 }

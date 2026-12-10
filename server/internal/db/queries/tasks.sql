@@ -41,6 +41,18 @@ UPDATE tasks
 SET deleted_at = @now, updated_at = @now, server_rev = @server_rev
 WHERE id = @id AND user_id = @user_id AND deleted_at IS NULL;
 
+-- name: RestoreTask :execrows
+UPDATE tasks
+SET deleted_at = NULL, updated_at = @now, server_rev = @server_rev
+WHERE id = @id AND user_id = @user_id AND deleted_at IS NOT NULL;
+
+-- name: ListTasksCreatedAt :many
+-- Live tasks stamped with one created_at: what a single generator call
+-- inserted, since it uses the timestamp the server gave it.
+SELECT * FROM tasks
+WHERE user_id = @user_id AND created_at = @created_at AND deleted_at IS NULL AND id <> @exclude_id
+ORDER BY id;
+
 -- name: SoftDeleteTasksByMilestone :exec
 UPDATE tasks
 SET deleted_at = @now, updated_at = @now, server_rev = @server_rev
