@@ -21,7 +21,7 @@ type api struct {
 }
 
 // NewRouter builds the HTTP handler for the whole API.
-func NewRouter(svc *service.Service, tokens *auth.Issuer, corsOrigins []string, log *slog.Logger) http.Handler {
+func NewRouter(svc *service.Service, tokens *auth.Issuer, corsOrigins []string, log *slog.Logger, aiTimeout time.Duration) http.Handler {
 	a := &api{svc: svc, log: log}
 
 	r := chi.NewRouter()
@@ -85,7 +85,8 @@ func NewRouter(svc *service.Service, tokens *auth.Issuer, corsOrigins []string, 
 			})
 
 			r.Group(func(r chi.Router) {
-				r.Use(middleware.Timeout(90 * time.Second))
+				// The generator enforces aiTimeout itself; leave it room to report.
+				r.Use(middleware.Timeout(max(90*time.Second, aiTimeout+15*time.Second)))
 				r.Post("/ai/decompose-plan", a.decomposePlan)
 				r.Post("/ai/breakdown-task", a.breakdownTask)
 				r.Post("/ai/revise-plan", a.revisePlan)

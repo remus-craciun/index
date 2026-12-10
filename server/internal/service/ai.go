@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/remus-craciun/index/server/internal/ai"
+	"github.com/remus-craciun/index/server/internal/db"
 	"github.com/remus-craciun/index/server/internal/db/sqlcgen"
 	"github.com/remus-craciun/index/server/internal/timeutil"
 )
@@ -24,8 +27,8 @@ type DecomposeInput struct {
 	Weekdays      *int    `json:"weekdays"` // bitmask, Monday = 1 … Sunday = 64; omitted means every day
 }
 
-// DecomposePlan asks the planner for a curriculum, schedules its tasks
-// across days from the start date and persists the whole plan.
+// DecomposePlan asks the generator to build and store a curriculum, with
+// its tasks scheduled across days from the start date, and returns it.
 func (s *Service) DecomposePlan(ctx context.Context, userID string, in DecomposeInput) (PlanDetail, error) {
 	if s.planner == nil {
 		return PlanDetail{}, ErrAIDisabled
@@ -71,69 +74,33 @@ func (s *Service) DecomposePlan(ctx context.Context, userID string, in Decompose
 		return PlanDetail{}, invalid("weekdays must be a bitmask between 1 and 127")
 	}
 
-	draft, err := s.planner.DecomposePlan(ctx, ai.DecomposeRequest{
-		Prompt: prompt, StartDate: startStr, TargetDate: target, MinutesPerDay: perDay, Weekdays: weekdays,
-	})
-	if err != nil {
-		return PlanDetail{}, err
-	}
-
-	var minutes []int
-	for _, m := range draft.Milestones {
-		for _, t := range m.Tasks {
-			minutes = append(minutes, t.EstimatedMinutes)
-		}
-	}
-	dates := ai.Schedule(start, perDay, minutes, weekdays)
-	if target == "" && len(dates) > 0 {
-		target = timeutil.FormatDate(dates[len(dates)-1])
-	}
-
 	planID := uuid.Must(uuid.NewV7()).String()
-	err = s.store.InWriteTx(ctx, func(q *sqlcgen.Queries, rev int64) error {
-		now := s.nowString()
-		if err := q.InsertPlan(ctx, sqlcgen.InsertPlanParams{
-			ID: planID, UserID: userID, Title: draft.Title, Description: draft.Description,
-			TargetDate: &target, Status: "active", Weekdays: int64(weekdays), CreatedAt: now, UpdatedAt: now, ServerRev: rev,
-		}); err != nil {
-			return err
-		}
-		i := 0
-		for _, m := range draft.Milestones {
-			milestoneID := uuid.Must(uuid.NewV7()).String()
-			if err := q.InsertMilestone(ctx, sqlcgen.InsertMilestoneParams{
-				ID: milestoneID, PlanID: planID, UserID: userID, Title: m.Title, OrderIndex: int64(m.OrderIndex),
-				Status: "active", CreatedAt: now, UpdatedAt: now, ServerRev: rev,
-			}); err != nil {
-				return err
-			}
-			for _, t := range m.Tasks {
-				date := timeutil.FormatDate(dates[i])
-				est := int64(t.EstimatedMinutes)
-				i++
-				if err := q.InsertTask(ctx, sqlcgen.InsertTaskParams{
-					ID: uuid.Must(uuid.NewV7()).String(), UserID: userID, MilestoneID: &milestoneID,
-					Title: t.Title, Notes: t.Notes, ScheduledDate: &date, EstimatedMinutes: &est,
-					Status: "pending", CreatedAt: now, UpdatedAt: now, ServerRev: rev,
-				}); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
+	if err := s.planner.DecomposePlan(ctx, ai.DecomposeRequest{
+		PlanID: planID, UserID: userID, Now: s.nowString(),
+		Prompt: prompt, StartDate: startStr, TargetDate: target, MinutesPerDay: perDay, Weekdays: weekdays,
+	}); err != nil {
+		return PlanDetail{}, err
+	}
+	// The generator wrote the plan; read it back.
+	plan, err := s.GetPlan(ctx, userID, planID)
+	if errors.Is(err, ErrNotFound) {
+		return PlanDetail{}, fmt.Errorf("%w: the generator did not store plan %s", ai.ErrBadOutput, planID)
+	}
 	if err != nil {
 		return PlanDetail{}, err
 	}
-	return s.GetPlan(ctx, userID, planID)
+	if len(plan.Milestones) == 0 {
+		return PlanDetail{}, fmt.Errorf("%w: plan %s has no milestones", ai.ErrBadOutput, planID)
+	}
+	return plan, nil
 }
 
 type BreakdownInput struct {
 	TaskID string `json:"task_id"`
 }
 
-// BreakdownTask replaces a task with AI-generated subtasks that inherit its
-// milestone and scheduled date. The original task is soft-deleted.
+// BreakdownTask has the generator replace a task with subtasks that inherit
+// its milestone and scheduled date. The original task is soft-deleted.
 func (s *Service) BreakdownTask(ctx context.Context, userID string, in BreakdownInput) ([]Task, error) {
 	if s.planner == nil {
 		return nil, ErrAIDisabled
@@ -142,7 +109,7 @@ func (s *Service) BreakdownTask(ctx context.Context, userID string, in Breakdown
 	if err != nil {
 		return nil, wrapNotFound(err)
 	}
-	req := ai.BreakdownRequest{TaskTitle: task.Title, TaskNotes: task.Notes}
+	req := ai.BreakdownRequest{TaskID: task.ID, UserID: userID, Now: s.nowString(), TaskTitle: task.Title, TaskNotes: task.Notes}
 	if task.EstimatedMinutes != nil {
 		req.EstimatedMinutes = int(*task.EstimatedMinutes)
 	}
@@ -155,42 +122,32 @@ func (s *Service) BreakdownTask(ctx context.Context, userID string, in Breakdown
 		}
 	}
 
-	drafts, err := s.planner.BreakdownTask(ctx, req)
+	if task.MilestoneID != nil {
+		req.MilestoneID = *task.MilestoneID
+	}
+	if task.ScheduledDate != nil {
+		req.ScheduledDate = *task.ScheduledDate
+	}
+
+	ids, err := s.planner.BreakdownTask(ctx, req)
+	if errors.Is(err, ai.ErrTaskGone) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	out := make([]Task, 0, len(drafts))
-	err = s.store.InWriteTx(ctx, func(q *sqlcgen.Queries, rev int64) error {
-		now := s.nowString()
-		// The model call is slow; make sure the task was not deleted meanwhile.
-		n, err := q.SoftDeleteTask(ctx, sqlcgen.SoftDeleteTaskParams{Now: &now, ServerRev: rev, ID: task.ID, UserID: userID})
+	// The generator replaced the task; read the subtasks back.
+	out := make([]Task, 0, len(ids))
+	for _, id := range ids {
+		t, err := s.store.GetTask(ctx, sqlcgen.GetTaskParams{ID: id, UserID: userID})
+		if db.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: the generator did not store subtask %s", ai.ErrBadOutput, id)
+		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if n == 0 {
-			return ErrNotFound
-		}
-		for _, d := range drafts {
-			id := uuid.Must(uuid.NewV7()).String()
-			est := int64(d.EstimatedMinutes)
-			if err := q.InsertTask(ctx, sqlcgen.InsertTaskParams{
-				ID: id, UserID: userID, MilestoneID: task.MilestoneID, Title: d.Title, Notes: d.Notes,
-				ScheduledDate: task.ScheduledDate, EstimatedMinutes: &est, Status: "pending",
-				CreatedAt: now, UpdatedAt: now, ServerRev: rev,
-			}); err != nil {
-				return err
-			}
-			t, err := q.GetTask(ctx, sqlcgen.GetTaskParams{ID: id, UserID: userID})
-			if err != nil {
-				return err
-			}
-			out = append(out, taskFromRow(t))
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		out = append(out, taskFromRow(t))
 	}
 	return out, nil
 }

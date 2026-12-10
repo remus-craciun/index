@@ -5,19 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
 type Config struct {
-	Port         string
-	DBPath       string
-	JWTSecret    []byte
-	GeminiAPIKey string
-	GeminiModel  string
-	CORSOrigins  []string
-	AccessTTL    time.Duration
-	RefreshTTL   time.Duration
+	Port      string
+	DBPath    string
+	JWTSecret []byte
+	// GeneratorURL is the db-generator endpoint, e.g.
+	// http://db-generator:8080/index. Empty disables the AI endpoints.
+	GeneratorURL     string
+	GeneratorDB      string // database file name as the generator sees it
+	GeneratorTimeout time.Duration
+	CORSOrigins      []string
+	AccessTTL        time.Duration
+	RefreshTTL       time.Duration
 }
 
 // Load reads configuration from environment variables, filling in any that
@@ -30,9 +34,9 @@ func Load() (Config, error) {
 		Port:         env("PORT", "8080"),
 		DBPath:       env("DB_PATH", "/data/app.db"),
 		JWTSecret:    []byte(os.Getenv("JWT_SECRET")),
-		GeminiAPIKey: os.Getenv("GEMINI_API_KEY"),
-		GeminiModel:  env("GEMINI_MODEL", "gemini-flash-latest"),
+		GeneratorURL: os.Getenv("DB_GENERATOR_URL"),
 	}
+	c.GeneratorDB = env("DB_GENERATOR_DB", filepath.Base(c.DBPath))
 	for _, o := range strings.Split(env("CORS_ORIGINS", "*"), ",") {
 		if o = strings.TrimSpace(o); o != "" {
 			c.CORSOrigins = append(c.CORSOrigins, o)
@@ -45,6 +49,9 @@ func Load() (Config, error) {
 	}
 	// 0 (the default) means refresh tokens never expire; sessions end on logout.
 	if c.RefreshTTL, err = duration("REFRESH_TTL", 0); err != nil {
+		return c, err
+	}
+	if c.GeneratorTimeout, err = duration("DB_GENERATOR_TIMEOUT", 5*time.Minute); err != nil {
 		return c, err
 	}
 	if len(c.JWTSecret) < 32 {

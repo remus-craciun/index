@@ -69,6 +69,10 @@ class PublicApi {
   }
 }
 
+/// How long AI calls wait. The server's db-generator can take minutes to
+/// build and store a plan (its default timeout is 5 minutes).
+const aiTimeout = Duration(minutes: 6);
+
 /// Authenticated API bound to one server.
 class Api {
   Api._(this._dio);
@@ -125,7 +129,7 @@ class Api {
             'minutes_per_day': minutesPerDay,
             'weekdays': weekdays,
           },
-          options: Options(receiveTimeout: const Duration(seconds: 100)),
+          options: Options(receiveTimeout: aiTimeout),
         );
         return res.data!;
       });
@@ -137,7 +141,7 @@ class Api {
         final res = await _dio.post<Map<String, dynamic>>(
           '/ai/revise-plan',
           data: {'plan_id': planId, 'instruction': instruction, 'today': today},
-          options: Options(receiveTimeout: const Duration(seconds: 100)),
+          options: Options(receiveTimeout: aiTimeout),
         );
         return res.data!;
       });
@@ -162,7 +166,7 @@ class Api {
         final res = await _dio.post<Map<String, dynamic>>(
           '/ai/breakdown-task',
           data: {'task_id': taskId},
-          options: Options(receiveTimeout: const Duration(seconds: 100)),
+          options: Options(receiveTimeout: aiTimeout),
         );
         return res.data!;
       });

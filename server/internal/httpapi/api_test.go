@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -19,15 +20,37 @@ import (
 	"github.com/remus-craciun/index/server/internal/ai"
 	"github.com/remus-craciun/index/server/internal/auth"
 	"github.com/remus-craciun/index/server/internal/db"
+	"github.com/remus-craciun/index/server/internal/db/sqlcgen"
 	"github.com/remus-craciun/index/server/internal/httpapi"
 	"github.com/remus-craciun/index/server/internal/service"
 )
 
 const testSecret = "0123456789abcdef0123456789abcdef"
 
+type taskDraft struct {
+	Title            string
+	EstimatedMinutes int
+	Notes            string
+}
+
+type milestoneDraft struct {
+	Title      string
+	OrderIndex int
+	Tasks      []taskDraft
+}
+
+type planDraft struct {
+	Title       string
+	Description string
+	Milestones  []milestoneDraft
+}
+
+// fakePlanner stands in for the db-generator service: like it, it writes
+// generated plans and subtasks straight to the database.
 type fakePlanner struct {
-	plan     ai.PlanDraft
-	subtasks []ai.TaskDraft
+	store    *db.Store
+	plan     planDraft
+	subtasks []taskDraft
 	gotReq   ai.DecomposeRequest
 
 	// revise builds the model's answer from the current plan.
@@ -40,14 +63,84 @@ func (f *fakePlanner) RevisePlan(_ context.Context, req ai.ReviseRequest) (ai.Pl
 	return f.revise(req), nil
 }
 
-func (f *fakePlanner) DecomposePlan(_ context.Context, req ai.DecomposeRequest) (ai.PlanDraft, error) {
+func (f *fakePlanner) DecomposePlan(ctx context.Context, req ai.DecomposeRequest) error {
 	f.gotReq = req
-	p := f.plan
-	return p, p.Validate()
+	ms := append([]milestoneDraft(nil), f.plan.Milestones...)
+	sort.SliceStable(ms, func(i, j int) bool { return ms[i].OrderIndex < ms[j].OrderIndex })
+	var minutes []int
+	for _, m := range ms {
+		for _, t := range m.Tasks {
+			minutes = append(minutes, t.EstimatedMinutes)
+		}
+	}
+	start, _ := time.Parse(time.DateOnly, req.StartDate)
+	dates := ai.Schedule(start, req.MinutesPerDay, minutes, req.Weekdays)
+	target := req.TargetDate
+	if target == "" {
+		target = dates[len(dates)-1].Format(time.DateOnly)
+	}
+	return f.store.InWriteTx(ctx, func(q *sqlcgen.Queries, rev int64) error {
+		now := req.Now
+		if err := q.InsertPlan(ctx, sqlcgen.InsertPlanParams{
+			ID: req.PlanID, UserID: req.UserID, Title: f.plan.Title, Description: f.plan.Description, TargetDate: &target,
+			Status: "active", Weekdays: int64(req.Weekdays), CreatedAt: now, UpdatedAt: now, ServerRev: rev,
+		}); err != nil {
+			return err
+		}
+		i := 0
+		for n, m := range ms {
+			mid := uuid.NewString()
+			if err := q.InsertMilestone(ctx, sqlcgen.InsertMilestoneParams{
+				ID: mid, PlanID: req.PlanID, UserID: req.UserID, Title: m.Title, OrderIndex: int64(n + 1),
+				Status: "active", CreatedAt: now, UpdatedAt: now, ServerRev: rev,
+			}); err != nil {
+				return err
+			}
+			for _, t := range m.Tasks {
+				date, est := dates[i].Format(time.DateOnly), int64(t.EstimatedMinutes)
+				i++
+				if err := q.InsertTask(ctx, sqlcgen.InsertTaskParams{
+					ID: uuid.NewString(), UserID: req.UserID, MilestoneID: &mid, Title: t.Title, Notes: t.Notes,
+					ScheduledDate: &date, EstimatedMinutes: &est, Status: "pending", CreatedAt: now, UpdatedAt: now, ServerRev: rev,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
-func (f *fakePlanner) BreakdownTask(context.Context, ai.BreakdownRequest) ([]ai.TaskDraft, error) {
-	return ai.ValidateTasks(f.subtasks)
+func (f *fakePlanner) BreakdownTask(ctx context.Context, req ai.BreakdownRequest) ([]string, error) {
+	var ids []string
+	err := f.store.InWriteTx(ctx, func(q *sqlcgen.Queries, rev int64) error {
+		n, err := q.SoftDeleteTask(ctx, sqlcgen.SoftDeleteTaskParams{Now: &req.Now, ServerRev: rev, ID: req.TaskID, UserID: req.UserID})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ai.ErrTaskGone
+		}
+		var mid, date *string
+		if req.MilestoneID != "" {
+			mid = &req.MilestoneID
+		}
+		if req.ScheduledDate != "" {
+			date = &req.ScheduledDate
+		}
+		for _, t := range f.subtasks {
+			id, est := uuid.NewString(), int64(t.EstimatedMinutes)
+			if err := q.InsertTask(ctx, sqlcgen.InsertTaskParams{
+				ID: id, UserID: req.UserID, MilestoneID: mid, Title: t.Title, Notes: t.Notes, ScheduledDate: date,
+				EstimatedMinutes: &est, Status: "pending", CreatedAt: req.Now, UpdatedAt: req.Now, ServerRev: rev,
+			}); err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		return nil
+	})
+	return ids, err
 }
 
 type client struct {
@@ -64,9 +157,12 @@ func newServer(t *testing.T, planner ai.Planner) *client {
 	}
 	t.Cleanup(func() { store.Close() })
 	tokens := auth.NewIssuer([]byte(testSecret), time.Minute, 0)
+	if fp, ok := planner.(*fakePlanner); ok {
+		fp.store = store
+	}
 	svc := service.New(store, tokens, planner)
 	log := slog.New(slog.NewTextHandler(testWriter{t}, nil))
-	srv := httptest.NewServer(httpapi.NewRouter(svc, tokens, []string{"*"}, log))
+	srv := httptest.NewServer(httpapi.NewRouter(svc, tokens, []string{"*"}, log, time.Minute))
 	t.Cleanup(srv.Close)
 	return &client{t: t, base: srv.URL + "/api/v1"}
 }
@@ -345,16 +441,16 @@ func TestSync(t *testing.T) {
 
 func TestAIDecomposeAndBreakdown(t *testing.T) {
 	fp := &fakePlanner{
-		plan: ai.PlanDraft{
+		plan: planDraft{
 			Title: "Distributed Go", Description: "6 weeks",
-			Milestones: []ai.MilestoneDraft{
-				{Title: "Phase 2", OrderIndex: 2, Tasks: []ai.TaskDraft{{Title: "Raft", EstimatedMinutes: 60}}},
-				{Title: "Phase 1", OrderIndex: 1, Tasks: []ai.TaskDraft{
+			Milestones: []milestoneDraft{
+				{Title: "Phase 2", OrderIndex: 2, Tasks: []taskDraft{{Title: "Raft", EstimatedMinutes: 60}}},
+				{Title: "Phase 1", OrderIndex: 1, Tasks: []taskDraft{
 					{Title: "Goroutines", EstimatedMinutes: 30}, {Title: "Channels", EstimatedMinutes: 30},
 				}},
 			},
 		},
-		subtasks: []ai.TaskDraft{{Title: "Read paper", EstimatedMinutes: 30}, {Title: "Implement", EstimatedMinutes: 30}},
+		subtasks: []taskDraft{{Title: "Read paper", EstimatedMinutes: 30}, {Title: "Implement", EstimatedMinutes: 30}},
 	}
 	c := newServer(t, fp)
 	c.login()
@@ -537,13 +633,13 @@ func TestRecurrencesAndTaskTimes(t *testing.T) {
 
 func TestRevisePlan(t *testing.T) {
 	fp := &fakePlanner{
-		plan: ai.PlanDraft{
+		plan: planDraft{
 			Title: "Go", Description: "basics",
-			Milestones: []ai.MilestoneDraft{
-				{Title: "Foundations", OrderIndex: 1, Tasks: []ai.TaskDraft{
+			Milestones: []milestoneDraft{
+				{Title: "Foundations", OrderIndex: 1, Tasks: []taskDraft{
 					{Title: "Syntax", EstimatedMinutes: 30}, {Title: "Types", EstimatedMinutes: 30}, {Title: "Maps", EstimatedMinutes: 30},
 				}},
-				{Title: "Concurrency", OrderIndex: 2, Tasks: []ai.TaskDraft{{Title: "Goroutines", EstimatedMinutes: 60}}},
+				{Title: "Concurrency", OrderIndex: 2, Tasks: []taskDraft{{Title: "Goroutines", EstimatedMinutes: 60}}},
 			},
 		},
 	}
@@ -689,13 +785,13 @@ func echo(cur ai.CurrentPlan, edit func(*ai.RevTask)) ai.PlanRevision {
 
 func TestReviseSchedule(t *testing.T) {
 	fp := &fakePlanner{
-		plan: ai.PlanDraft{
+		plan: planDraft{
 			Title: "Go",
-			Milestones: []ai.MilestoneDraft{
-				{Title: "Foundations", OrderIndex: 1, Tasks: []ai.TaskDraft{
+			Milestones: []milestoneDraft{
+				{Title: "Foundations", OrderIndex: 1, Tasks: []taskDraft{
 					{Title: "Syntax", EstimatedMinutes: 30}, {Title: "Types", EstimatedMinutes: 30}, {Title: "Maps", EstimatedMinutes: 30},
 				}},
-				{Title: "Concurrency", OrderIndex: 2, Tasks: []ai.TaskDraft{{Title: "Goroutines", EstimatedMinutes: 60}}},
+				{Title: "Concurrency", OrderIndex: 2, Tasks: []taskDraft{{Title: "Goroutines", EstimatedMinutes: 60}}},
 			},
 		},
 	}
@@ -844,13 +940,13 @@ func TestReviseSchedule(t *testing.T) {
 
 func TestReviseKeepsWeekdaysUnlessInstructionChangesThem(t *testing.T) {
 	fp := &fakePlanner{
-		plan: ai.PlanDraft{
+		plan: planDraft{
 			Title: "Go", Description: "basics",
-			Milestones: []ai.MilestoneDraft{
-				{Title: "Foundations", OrderIndex: 1, Tasks: []ai.TaskDraft{
+			Milestones: []milestoneDraft{
+				{Title: "Foundations", OrderIndex: 1, Tasks: []taskDraft{
 					{Title: "Syntax", EstimatedMinutes: 30}, {Title: "Types", EstimatedMinutes: 30}, {Title: "Maps", EstimatedMinutes: 30},
 				}},
-				{Title: "Concurrency", OrderIndex: 2, Tasks: []ai.TaskDraft{{Title: "Goroutines", EstimatedMinutes: 60}}},
+				{Title: "Concurrency", OrderIndex: 2, Tasks: []taskDraft{{Title: "Goroutines", EstimatedMinutes: 60}}},
 			},
 		},
 	}

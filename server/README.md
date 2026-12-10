@@ -2,14 +2,14 @@
 
 Backend for a single-user, offline-first productivity app: ad-hoc tasks, AI-generated learning plans, a merged "Today" schedule, and delta sync for the mobile client.
 
-Go, chi, SQLite (`modernc.org/sqlite`, CGO-free, WAL mode), sqlc, JWT, and Gemini structured output. The same process serves the Flutter web app at `/`.
+Go, chi, SQLite (`modernc.org/sqlite`, CGO-free, WAL mode), sqlc, JWT, and a local db-generator agent service for AI plans. The same process serves the Flutter web app at `/`.
 
 ## Run locally
 
 Run these commands from this `server/` directory.
 
 ```sh
-cp .env.example .env   # then set JWT_SECRET (openssl rand -hex 32) and GEMINI_API_KEY
+cp .env.example .env   # then set JWT_SECRET (openssl rand -hex 32) and DB_GENERATOR_URL
 go run .               # loads .env automatically; real env vars take priority
 go test ./...
 ```
@@ -27,8 +27,9 @@ go tool sqlc generate
 | `PORT` | `8080` | |
 | `DB_PATH` | `/data/app.db` | Put this on a persistent volume |
 | `JWT_SECRET` | – | **Required**, at least 32 bytes |
-| `GEMINI_API_KEY` | – | Optional; AI endpoints return 503 without it |
-| `GEMINI_MODEL` | `gemini-flash-latest` | Any Gemini model that supports structured output |
+| `DB_GENERATOR_URL` | – | Optional, e.g. `http://db-generator:8080/index`; AI endpoints return 503 without it |
+| `DB_GENERATOR_DB` | file name in `DB_PATH` | The database file as the generator sees it |
+| `DB_GENERATOR_TIMEOUT` | `5m` | Per call; the AI routes and server write timeout stretch to fit |
 | `CORS_ORIGINS` | `*` | Comma-separated |
 | `ACCESS_TTL` / `REFRESH_TTL` | `15m` / `0` | Go duration syntax. `REFRESH_TTL=0` means refresh tokens never expire |
 
@@ -49,7 +50,7 @@ The script builds with `INDEX_SAME_ORIGIN=true`. That build fills the setup scre
 In Coolify, set the application's **Base Directory** to `/server`. `main.go` is at the root of that folder, so Railpack builds it with no extra configuration. Then:
 
 1. Add a persistent storage volume mounted at `/data`.
-2. Set `JWT_SECRET` and `GEMINI_API_KEY` as secrets.
+2. Set `JWT_SECRET` as a secret, and `DB_GENERATOR_URL` if a db-generator service can reach the same database.
 3. Point the health check at `GET /healthz`. It returns 503 if the database is unreachable.
 
 Migrations run automatically at startup.
@@ -90,9 +91,9 @@ How the endpoints behave:
 - **Deletes are soft.** They set `deleted_at`.
 - **Errors** look like `{"error": {"code", "message"}}`.
 - **`/today`** lists pending tasks scheduled on or before the date, ordered overdue first, then learning tasks, then ad-hoc ones. Tasks completed or skipped on that date come after them. Items carry `overdue`, `milestone_title`, `plan_id` and `plan_title`.
-- **`/ai/decompose-plan`** asks Gemini for a plan (JSON schema enforced). The prompt names the `weekdays` the learner can work (a bitmask, Monday = 1 … Sunday = 64; omitted means every day) and sizes the total minutes to those days only. Tasks are then packed from `start_date` onto those weekdays, filling up to `minutes_per_day` each day. It saves the plan and returns it nested.
-- **`/ai/revise-plan`** sends the current plan (with IDs, statuses, dates and times), a calendar of the coming weeks, the days the learner can work, and the request to Gemini, then reconciles the answer. It returns `{revision, summary, changes, minutes_per_day, weekdays}`, where `changes` lists what was added, removed, updated, moved or rescheduled. `weekdays` stays as stored on the plan unless the request changes which days they can work. Nothing is stored until the client posts `revision` to **`/plans/{id}/apply-revision`**, which saves the mask too. The model states schedule changes per task (`new_date`, `new_start_time`; null keeps the task's day or time, `"none"` clears the time) and for the whole plan (`reschedule_from`, `minutes_per_day`). Pending tasks keep their day unless the revision moves them, changes the timeline or working days, or adds, removes, resizes or reorders tasks; then the tasks without a new day are re-spread over the working days from `start_date` (or `reschedule_from`) around the ones fixed to a day. End times follow from `estimated_minutes`, and tasks given the same time on one day run back to back. Whichever endpoint receives it, a revision can't edit or remove completed or skipped tasks: dropped ones go back to their milestone, and IDs that don't belong to the plan become new items. The daily budget defaults to the plan's busiest scheduled day. The live prompt eval runs with `go test -tags live -run TestLiveRevise ./internal/ai/` (needs `GEMINI_API_KEY`).
-- **`/ai/breakdown-task`** replaces a task with 2–8 subtasks. They inherit its milestone and date, and the original task is soft-deleted.
+- **`/ai/decompose-plan`** asks the db-generator service to build a plan and write it into the database itself (plan, milestones, tasks, stamped with a fresh sync revision); the server only picks the plan ID and reads it back. The prompt names the `weekdays` the learner can work (a bitmask, Monday = 1 … Sunday = 64; omitted means every day) and sizes the total minutes to those days only. The generator packs tasks from `start_date` onto those weekdays (it is given the allowed dates), filling up to `minutes_per_day` each day. The plan is returned nested.
+- **`/ai/revise-plan`** sends the current plan (with IDs, statuses, dates and times), a calendar of the coming weeks, the days the learner can work, and the request to the db-generator as a preview (it is told not to write and to reply with JSON), then reconciles the answer. It returns `{revision, summary, changes, minutes_per_day, weekdays}`, where `changes` lists what was added, removed, updated, moved or rescheduled. `weekdays` stays as stored on the plan unless the request changes which days they can work. Nothing is stored until the client posts `revision` to **`/plans/{id}/apply-revision`**, which saves the mask too. The model states schedule changes per task (`new_date`, `new_start_time`; null keeps the task's day or time, `"none"` clears the time) and for the whole plan (`reschedule_from`, `minutes_per_day`). Pending tasks keep their day unless the revision moves them, changes the timeline or working days, or adds, removes, resizes or reorders tasks; then the tasks without a new day are re-spread over the working days from `start_date` (or `reschedule_from`) around the ones fixed to a day. End times follow from `estimated_minutes`, and tasks given the same time on one day run back to back. Whichever endpoint receives it, a revision can't edit or remove completed or skipped tasks: dropped ones go back to their milestone, and IDs that don't belong to the plan become new items. The daily budget defaults to the plan's busiest scheduled day. The live prompt eval runs with `go test -tags live -run TestLiveRevise ./internal/ai/` (needs `DB_GENERATOR_URL`).
+- **`/ai/breakdown-task`** has the db-generator replace a task with 2–8 subtasks in the database. They inherit its milestone and date, and the original task is soft-deleted; the server reads the new tasks back by the IDs the generator reports.
 
 ## Sync contract
 
