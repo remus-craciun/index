@@ -9,20 +9,22 @@ import (
 	"os"
 	"regexp"
 	"testing"
+	"time"
 )
 
-// Live eval of the revise prompt against the real model. It costs API calls,
-// so it only runs with the build tag:
+// Live eval of the revise prompt against the db-generator service. It costs
+// generator calls, so it only runs with the build tag:
 //
 //	set -a; source .env; set +a; go test -tags live -run TestLiveRevise -v ./internal/ai/
 
 var scheduleText = regexp.MustCompile(`(?i)\b\d{1,2}(:\d{2})?\s?(am|pm)\b|\b\d{1,2}:\d{2}\b`)
 
 func TestLiveRevise(t *testing.T) {
-	g, err := NewGemini(context.Background(), os.Getenv("GEMINI_API_KEY"), os.Getenv("GEMINI_MODEL"))
-	if err != nil {
-		t.Fatal(err)
+	url := os.Getenv("DB_GENERATOR_URL")
+	if url == "" {
+		t.Skip("DB_GENERATOR_URL not set")
 	}
+	g := NewGenerator(url, "", 5*time.Minute)
 	cur := CurrentPlan{
 		Title: "Learn Go", Description: "Go basics to concurrency", TargetDate: "2026-10-12",
 		Milestones: []CurrentMilestone{

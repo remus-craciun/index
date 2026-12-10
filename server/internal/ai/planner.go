@@ -1,45 +1,25 @@
-// Package ai turns free-form goals into structured learning plans using an
-// LLM constrained to a JSON schema.
+// Package ai talks to the db-generator service, an agent that turns
+// free-form goals into learning plans stored in the app's database.
 package ai
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sort"
-	"strings"
 )
 
-// ErrUnavailable wraps failures talking to the model provider.
+// ErrUnavailable wraps failures talking to the generator service.
 var ErrUnavailable = errors.New("ai provider unavailable")
 
-// ErrBadOutput means the model returned JSON that failed validation.
+// ErrBadOutput means the generator returned or stored something unusable.
 var ErrBadOutput = errors.New("ai returned an unusable plan")
 
-const (
-	minTaskMinutes = 5
-	maxTaskMinutes = 240
-)
-
-type TaskDraft struct {
-	Title            string `json:"title"`
-	EstimatedMinutes int    `json:"estimated_minutes"`
-	Notes            string `json:"notes"`
-}
-
-type MilestoneDraft struct {
-	Title      string      `json:"title"`
-	OrderIndex int         `json:"order_index"`
-	Tasks      []TaskDraft `json:"tasks"`
-}
-
-type PlanDraft struct {
-	Title       string           `json:"title"`
-	Description string           `json:"description"`
-	Milestones  []MilestoneDraft `json:"milestones"`
-}
+// ErrTaskGone means the task to break down no longer exists.
+var ErrTaskGone = errors.New("task no longer exists")
 
 type DecomposeRequest struct {
+	PlanID        string // id the generator must give the new plan
+	UserID        string
+	Now           string // canonical timestamp for created_at / updated_at
 	Prompt        string
 	StartDate     string // YYYY-MM-DD
 	TargetDate    string // YYYY-MM-DD, optional
@@ -48,66 +28,28 @@ type DecomposeRequest struct {
 }
 
 type BreakdownRequest struct {
+	TaskID           string
+	UserID           string
+	Now              string
 	TaskTitle        string
 	TaskNotes        string
 	EstimatedMinutes int
+	MilestoneID      string // inherited by the subtasks; may be empty
+	ScheduledDate    string // inherited by the subtasks; may be empty
 	PlanTitle        string // optional context
 	MilestoneTitle   string // optional context
 }
 
-// Planner produces plan and task drafts. Implementations must return drafts
-// that have passed Validate / ValidateTasks.
+// Planner generates plans. DecomposePlan and BreakdownTask write their rows
+// to the database themselves; RevisePlan only proposes a revision.
 type Planner interface {
-	DecomposePlan(ctx context.Context, req DecomposeRequest) (PlanDraft, error)
-	BreakdownTask(ctx context.Context, req BreakdownRequest) ([]TaskDraft, error)
-	// RevisePlan applies a follow-up request to an existing plan. The result
-	// is validated and reconciled with the current plan by the caller.
+	// DecomposePlan stores a new plan with id req.PlanID, its milestones
+	// and its scheduled tasks.
+	DecomposePlan(ctx context.Context, req DecomposeRequest) error
+	// BreakdownTask soft-deletes the task and stores its subtasks,
+	// returning their ids in order.
+	BreakdownTask(ctx context.Context, req BreakdownRequest) ([]string, error)
+	// RevisePlan applies a follow-up request to an existing plan without
+	// storing anything. The result is reconciled by the caller.
 	RevisePlan(ctx context.Context, req ReviseRequest) (PlanRevision, error)
-}
-
-// Validate normalises a plan draft in place: trims text, orders milestones
-// by order_index and renumbers them 1..n, and clamps task durations.
-func (p *PlanDraft) Validate() error {
-	p.Title = strings.TrimSpace(p.Title)
-	p.Description = strings.TrimSpace(p.Description)
-	if p.Title == "" {
-		return fmt.Errorf("%w: missing title", ErrBadOutput)
-	}
-	if len(p.Milestones) == 0 {
-		return fmt.Errorf("%w: no milestones", ErrBadOutput)
-	}
-	sort.SliceStable(p.Milestones, func(i, j int) bool {
-		return p.Milestones[i].OrderIndex < p.Milestones[j].OrderIndex
-	})
-	for i := range p.Milestones {
-		m := &p.Milestones[i]
-		m.OrderIndex = i + 1
-		m.Title = strings.TrimSpace(m.Title)
-		if m.Title == "" {
-			return fmt.Errorf("%w: milestone %d has no title", ErrBadOutput, i+1)
-		}
-		tasks, err := ValidateTasks(m.Tasks)
-		if err != nil {
-			return fmt.Errorf("milestone %q: %w", m.Title, err)
-		}
-		m.Tasks = tasks
-	}
-	return nil
-}
-
-// ValidateTasks trims and clamps task drafts, rejecting an empty list.
-func ValidateTasks(tasks []TaskDraft) ([]TaskDraft, error) {
-	if len(tasks) == 0 {
-		return nil, fmt.Errorf("%w: no tasks", ErrBadOutput)
-	}
-	for i := range tasks {
-		t := &tasks[i]
-		t.Title = strings.TrimSpace(t.Title)
-		t.Notes = strings.TrimSpace(t.Notes)
-		if t.Title == "" {
-			return nil, fmt.Errorf("%w: task %d has no title", ErrBadOutput, i+1)
-		}
-		t.EstimatedMinutes = max(minTaskMinutes, min(maxTaskMinutes, t.EstimatedMinutes))
-	}
-	return tasks, nil
 }

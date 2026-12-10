@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"google.golang.org/genai"
 )
 
 // RevTask is a task in a revised plan. ID is set for an existing task that
@@ -144,60 +142,25 @@ Summary
   or anything about the current time of day), change nothing for that part and say plainly that it
   wasn't done.`
 
-var revisionTaskSchema = &genai.Schema{
-	Type: genai.TypeObject,
-	Properties: map[string]*genai.Schema{
-		"id":                {Type: genai.TypeString, Description: "ID of an existing task; omit for a new task."},
-		"title":             {Type: genai.TypeString},
-		"estimated_minutes": {Type: genai.TypeInteger, Minimum: ptr(float64(minTaskMinutes)), Maximum: ptr(float64(maxTaskMinutes))},
-		"new_date": {Type: genai.TypeString, Nullable: ptr(true),
-			Description: "YYYY-MM-DD to move the task to that day; null keeps its day."},
-		"new_start_time": {Type: genai.TypeString, Nullable: ptr(true),
-			Description: "HH:MM (24-hour) to set the time of day, \"none\" to remove it; null keeps it."},
-		"notes": {Type: genai.TypeString},
-	},
-	Required:         []string{"title", "estimated_minutes", "new_date", "new_start_time", "notes"},
-	PropertyOrdering: []string{"id", "title", "estimated_minutes", "new_date", "new_start_time", "notes"},
-}
-
-var revisionSchema = &genai.Schema{
-	Type: genai.TypeObject,
-	Properties: map[string]*genai.Schema{
-		"title":       {Type: genai.TypeString},
-		"description": {Type: genai.TypeString},
-		"minutes_per_day": {Type: genai.TypeInteger, Nullable: ptr(true), Minimum: ptr(10.0), Maximum: ptr(600.0),
-			Description: "New daily time budget in minutes; null keeps it."},
-		"working_days": {
-			Type:        genai.TypeArray,
-			MinItems:    ptr[int64](1),
-			Description: "Weekdays the learner can work after this request. Same as the current days unless the request changes them.",
-			Items: &genai.Schema{
-				Type: genai.TypeString,
-				Enum: []string{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"},
-			},
-		},
-		"reschedule_from": {Type: genai.TypeString, Nullable: ptr(true),
-			Description: "YYYY-MM-DD to re-spread pending tasks from that day; null keeps their days."},
-		"milestones": {
-			Type:     genai.TypeArray,
-			MinItems: ptr[int64](1),
-			Items: &genai.Schema{
-				Type: genai.TypeObject,
-				Properties: map[string]*genai.Schema{
-					"id":          {Type: genai.TypeString, Description: "ID of an existing milestone; omit for a new one."},
-					"title":       {Type: genai.TypeString},
-					"order_index": {Type: genai.TypeInteger, Minimum: ptr(1.0)},
-					"tasks":       {Type: genai.TypeArray, Items: revisionTaskSchema},
-				},
-				Required:         []string{"title", "order_index", "tasks"},
-				PropertyOrdering: []string{"id", "title", "order_index", "tasks"},
-			},
-		},
-		"summary": {Type: genai.TypeString, Description: "What changed, for the learner. Written last."},
-	},
-	Required:         []string{"title", "description", "working_days", "minutes_per_day", "reschedule_from", "milestones", "summary"},
-	PropertyOrdering: []string{"title", "description", "working_days", "minutes_per_day", "reschedule_from", "milestones", "summary"},
-}
+// reviseOutputFormat replaces a response schema: the generator returns
+// free text, so the JSON shape is spelled out and checked on our side.
+const reviseOutputFormat = `Output
+This is only a preview: do NOT read from or write to any database or file. Answer only from the plan
+below. Reply with only one JSON object of this shape (null where a field keeps things as they are):
+{
+  "title": "…",
+  "description": "…",
+  "working_days": ["Monday", …],
+  "minutes_per_day": null or 10-600,
+  "reschedule_from": null or "YYYY-MM-DD",
+  "milestones": [
+    {"id": "existing id, or omit", "title": "…", "order_index": 1,
+     "tasks": [{"id": "existing id, or omit", "title": "…", "estimated_minutes": 5-240,
+                "new_date": null or "YYYY-MM-DD", "new_start_time": null or "HH:MM" or "none",
+                "notes": "…"}]}
+  ],
+  "summary": "…"
+}`
 
 // revisePrompt lays out the request: the plan first, then the dates the
 // model needs, then the learner's request last so it is read in full context.
@@ -227,9 +190,10 @@ func revisePrompt(req ReviseRequest) string {
 	return b.String()
 }
 
-func (g *Gemini) RevisePlan(ctx context.Context, req ReviseRequest) (PlanRevision, error) {
+func (g *Generator) RevisePlan(ctx context.Context, req ReviseRequest) (PlanRevision, error) {
+	prompt := reviseInstruction + "\n\n" + reviseOutputFormat + "\n\n" + revisePrompt(req)
 	var out PlanRevision
-	if err := g.generate(ctx, reviseInstruction, revisePrompt(req), revisionSchema, &out); err != nil {
+	if err := g.runJSON(ctx, prompt, &out); err != nil {
 		return PlanRevision{}, err
 	}
 	if len(out.Milestones) == 0 {

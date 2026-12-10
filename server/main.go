@@ -44,14 +44,10 @@ func run(log *slog.Logger) error {
 	defer store.Close()
 
 	var planner ai.Planner
-	if cfg.GeminiAPIKey != "" {
-		g, err := ai.NewGemini(ctx, cfg.GeminiAPIKey, cfg.GeminiModel)
-		if err != nil {
-			return err
-		}
-		planner = g
+	if cfg.GeneratorURL != "" {
+		planner = ai.NewGenerator(cfg.GeneratorURL, cfg.GeneratorDB, cfg.GeneratorTimeout)
 	} else {
-		log.Warn("GEMINI_API_KEY not set; AI endpoints will return 503")
+		log.Warn("DB_GENERATOR_URL not set; AI endpoints will return 503")
 	}
 
 	tokens := auth.NewIssuer(cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL)
@@ -59,16 +55,17 @@ func run(log *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           httpapi.NewRouter(svc, tokens, cfg.CORSOrigins, log),
+		Handler:           httpapi.NewRouter(svc, tokens, cfg.CORSOrigins, log, cfg.GeneratorTimeout),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      120 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		// AI requests wait on the generator, so allow for its timeout.
+		WriteTimeout: max(120*time.Second, cfg.GeneratorTimeout+30*time.Second),
+		IdleTimeout:  120 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", srv.Addr, "db", cfg.DBPath, "model", cfg.GeminiModel)
+		log.Info("listening", "addr", srv.Addr, "db", cfg.DBPath, "generator", cfg.GeneratorURL)
 		errCh <- srv.ListenAndServe()
 	}()
 

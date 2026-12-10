@@ -38,7 +38,7 @@ func invalid(format string, args ...any) error {
 type Service struct {
 	store   *db.Store
 	tokens  *auth.Issuer
-	planner ai.Planner // nil when GEMINI_API_KEY is unset
+	planner ai.Planner // nil when DB_GENERATOR_URL is unset
 	now     func() time.Time
 }
 
